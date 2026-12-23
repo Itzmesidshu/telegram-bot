@@ -1,14 +1,11 @@
 
 import os
+import re
+import time
 import sqlite3
 import logging
-import time
 
-from telegram import (
-    Update,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardRemove
-)
+from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -19,10 +16,9 @@ from telegram.ext import (
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = 775680088
+GROUP_ID = int(os.environ["GROUP_ID"])
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
 db = sqlite3.connect("users.db", check_same_thread=False)
 
 db.execute("""
@@ -32,8 +28,7 @@ CREATE TABLE IF NOT EXISTS users (
     gender TEXT,
     registered INTEGER DEFAULT 0,
     active INTEGER DEFAULT 1,
-    premium INTEGER DEFAULT 0,
-    blocked INTEGER DEFAULT 0
+    premium INTEGER DEFAULT 0
 )
 """)
 
@@ -45,79 +40,56 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at INTEGER
 )
 """)
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS ratings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    rating TEXT,
-    created_at INTEGER
-)
-""")
-
 db.commit()
 
 pending = {}
 last_message = {}
 
 
-def is_admin(user_id):
-    return user_id == ADMIN_ID
-
-
-def get_user(user_id):
+def get_user(uid):
     return db.execute(
-        "SELECT * FROM users WHERE user_id = ?",
-        (user_id,)
+        "SELECT * FROM users WHERE user_id=?",
+        (uid,)
     ).fetchone()
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
+    uid = update.effective_user.id
 
-    if get_user(user.id):
-        await update.message.reply_text(
-            "Welcome back to MixoChat!\n"
-            "Use /profile to view your profile.\n"
-            "Use /help to see commands."
+    if not get_user(uid):
+        db.execute(
+            "INSERT INTO users (user_id) VALUES (?)",
+            (uid,)
         )
-        return
+        db.commit()
+        pending[uid] = "name"
 
-    db.execute(
-        "INSERT INTO users (user_id) VALUES (?)",
-        (user.id,)
-    )
-    db.commit()
-
-    pending[user.id] = "name"
-
-    await update.message.reply_text(
-        "Welcome to MixoChat!\n\n"
-        "Choose an anonymous display name:"
-    )
+        await update.message.reply_text(
+            "Welcome to MixoChat!\nChoose an anonymous display name:"
+        )
+    else:
+        await update.message.reply_text(
+            "Welcome back!\n/profile - Profile\n/help - Commands"
+        )
 
 
 async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    message = update.message.text.strip()
+    uid = update.effective_user.id
+    msg = update.message.text.strip()
 
-    if user_id not in pending:
-        return
-
-    if pending[user_id] == "name":
-        if len(message) < 3 or len(message) > 20:
+    if pending.get(uid) == "name":
+        if not re.fullmatch(r"[A-Za-z0-9_ ]{3,20}", msg):
             await update.message.reply_text(
-                "Name must be 3–20 characters."
+                "Use 3–20 letters, numbers or underscores."
             )
             return
 
         db.execute(
-            "UPDATE users SET display_name = ? WHERE user_id = ?",
-            (message, user_id)
+            "UPDATE users SET display_name=? WHERE user_id=?",
+            (msg, uid)
         )
         db.commit()
-
-        pending[user_id] = "gender"
+        pending[uid] = "gender"
 
         await update.message.reply_text(
             "Choose a private profile setting:",
@@ -128,239 +100,180 @@ async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         )
 
-    elif pending[user_id] == "gender":
-        choices = ["Male", "Female", "Prefer not to say"]
-
-        if message not in choices:
-            await update.message.reply_text(
-                "Please choose an option from the keyboard."
-            )
+    elif pending.get(uid) == "gender":
+        if msg not in ["Male", "Female", "Prefer not to say"]:
+            await update.message.reply_text("Choose an available option.")
             return
 
         db.execute(
-            """UPDATE users
-               SET gender = ?, registered = 1
-               WHERE user_id = ?""",
-            (message, user_id)
+            "UPDATE users SET gender=?, registered=1 WHERE user_id=?",
+            (msg, uid)
         )
         db.commit()
-
-        pending.pop(user_id, None)
+        pending.pop(uid, None)
 
         await update.message.reply_text(
-            "Registration complete!\n"
-            "Your profile is ready.\n\n"
-            "Use /help for commands.",
+            "Registration complete! Send a text to the community.",
             reply_markup=ReplyKeyboardRemove()
         )
 
 
 async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    data = get_user(user_id)
+    uid = update.effective_user.id
+    user = get_user(uid)
 
-    if not data or not data[3]:
-        await update.message.reply_text("Please register using /start.")
+    if not user or not user[3]:
+        await update.message.reply_text("Please use /start first.")
         return
 
     await update.message.reply_text(
-        f"Your MixoChat Profile\n\n"
-        f"Display name: {data[1]}\n"
-        f"Registration: Complete\n"
-        f"Premium: {'Active' if data[5] else 'Free'}"
-    )
-
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "MixoChat Commands\n\n"
-        "/start - Register\n"
-        "/profile - View profile\n"
-        "/stop - Pause your account\n"
-        "/resume - Resume your account\n"
-        "/report - Report a problem\n"
-        "/like - Submit a positive rating\n"
-        "/dislike - Submit a negative rating\n"
-        "/premium - Premium information"
+        f"Your profile\nDisplay name: {user[1]}\n"
+        f"Premium: {'Active' if user[5] else 'Free'}"
     )
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    db.execute(
-        "UPDATE users SET active = 0 WHERE user_id = ?",
-        (user_id,)
-    )
+    uid = update.effective_user.id
+    db.execute("UPDATE users SET active=0 WHERE user_id=?", (uid,))
     db.commit()
-
-    pending.pop(user_id, None)
-
-    await update.message.reply_text("Your account is paused.")
+    await update.message.reply_text("Posting paused.")
 
 
 async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-
-    db.execute(
-        "UPDATE users SET active = 1 WHERE user_id = ?",
-        (user_id,)
-    )
+    uid = update.effective_user.id
+    db.execute("UPDATE users SET active=1 WHERE user_id=?", (uid,))
     db.commit()
-
-    await update.message.reply_text("Your account is active again.")
+    await update.message.reply_text("Posting resumed.")
 
 
 async def report(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    uid = update.effective_user.id
     reason = " ".join(context.args).strip()
 
     if not reason:
-        await update.message.reply_text(
-            "Please write a reason.\nExample: /report spam"
-        )
+        await update.message.reply_text("Example: /report spam")
         return
 
     db.execute(
         "INSERT INTO reports (reporter_id, reason, created_at) VALUES (?, ?, ?)",
-        (user_id, reason[:300], int(time.time()))
+        (uid, reason[:300], int(time.time()))
     )
     db.commit()
 
     await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=f"New MixoChat report\nUser ID: {user_id}\nReason: {reason[:300]}"
+        ADMIN_ID,
+        f"New report\nReporter ID: {uid}\nReason: {reason[:300]}"
     )
-
-    await update.message.reply_text(
-        "Your report has been submitted to the admin."
-    )
-
-
-async def rate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    rating = update.message.text.split("@")[0].replace("/", "")
-
-    db.execute(
-        "INSERT INTO ratings (user_id, rating, created_at) VALUES (?, ?, ?)",
-        (user_id, rating, int(time.time()))
-    )
-    db.commit()
-
-    await update.message.reply_text("Thanks for your feedback!")
+    await update.message.reply_text("Report sent to admin.")
 
 
 async def premium(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "MixoChat Premium\n\n"
-        "Premium features are coming soon!\n"
-        "No payment is being collected currently."
+        "MixoChat Premium\nPremium profile themes and extra reactions "
+        "are planned. Payments are not active yet."
     )
 
 
 async def admin_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
+    if update.effective_user.id != ADMIN_ID:
         return
 
-    reports = db.execute(
-        "SELECT reporter_id, reason, created_at FROM reports ORDER BY id DESC LIMIT 10"
+    rows = db.execute(
+        "SELECT reporter_id, reason FROM reports ORDER BY id DESC LIMIT 10"
     ).fetchall()
 
-    if not reports:
-        await update.message.reply_text("No reports found.")
+    if not rows:
+        await update.message.reply_text("No reports.")
         return
 
-    for item in reports:
+    for row in rows:
         await update.message.reply_text(
-            f"Reporter: {item[0]}\nReason: {item[1]}"
+            f"Reporter: {row[0]}\nReason: {row[1]}"
         )
-
-
-async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    total = db.execute(
-        "SELECT COUNT(*) FROM users"
-    ).fetchone()[0]
-
-    active = db.execute(
-        "SELECT COUNT(*) FROM users WHERE active = 1"
-    ).fetchone()[0]
-
-    await update.message.reply_text(
-        f"MixoChat Statistics\n\nTotal users: {total}\nActive accounts: {active}"
-    )
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    uid = update.effective_user.id
+    msg = update.message.text.strip()
 
-    if user_id in pending:
+    if uid in pending:
         await registration(update, context)
         return
 
-    data = get_user(user_id)
+    user = get_user(uid)
 
-    if not data or data[3] != 1:
+    if not user or not user[3]:
+        await update.message.reply_text("Please register using /start.")
         return
 
-    if data[6]:
+    if not user[4]:
+        await update.message.reply_text("Posting is paused. Use /resume.")
+        return
+
+    if len(msg) < 1 or len(msg) > 500:
+        await update.message.reply_text("Message limit: 500 characters.")
         return
 
     now = time.time()
-
-    if now - last_message.get(user_id, 0) < 2:
-        await update.message.reply_text(
-            "Please slow down and avoid spam."
-        )
+    if now - last_message.get(uid, 0) < 5:
+        await update.message.reply_text("Please wait before posting again.")
         return
 
-    last_message[user_id] = now
+    if msg.count("http://") + msg.count("https://") > 0:
+        await update.message.reply_text("Links are not allowed.")
+        return
 
-    await update.message.reply_text(
-        "This is a moderated community bot. "
-        "Use the community group to participate."
-    )
+    last_message[uid] = now
+
+    display_name = user[1] or "Community Member"
+
+    try:
+        await context.bot.send_message(
+            chat_id=GROUP_ID,
+            text=f"🗨️ {display_name}\n\n{msg}"
+        )
+        await update.message.reply_text("Your message was posted.")
+    except Exception:
+        logging.exception("Group publishing failed")
+        await update.message.reply_text(
+            "Could not publish. Check that the bot is an admin in the group."
+        )
 
 
 async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Only text messages are supported.")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Media sharing is currently disabled. "
-        "Please use the moderated community rules."
+        "/start - Register\n"
+        "/profile - View profile\n"
+        "/stop - Pause posting\n"
+        "/resume - Resume posting\n"
+        "/report reason - Report a problem\n"
+        "/premium - Premium details\n"
+        "/admin_reports - Admin reports"
     )
-
-
-async def main_error(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Bot error: %s", context.error)
 
 
 def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("profile", profile))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("report", report))
     app.add_handler(CommandHandler("premium", premium))
-
-    app.add_handler(CommandHandler("like", rate))
-    app.add_handler(CommandHandler("dislike", rate))
-
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("admin_reports", admin_reports))
-    app.add_handler(CommandHandler("admin_stats", admin_stats))
 
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler)
     )
-
     app.add_handler(
         MessageHandler(filters.ALL & ~filters.TEXT, media_handler)
     )
-
-    app.add_error_handler(main_error)
 
     app.run_webhook(
         listen="0.0.0.0",
