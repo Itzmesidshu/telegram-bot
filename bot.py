@@ -2,436 +2,524 @@
 import os
 import sqlite3
 import logging
-from datetime import datetime, timezone
+import asyncio
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
 )
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ChatMemberHandler,
+    ContextTypes,
+    filters,
+)
+
+# ---------------- CONFIG ----------------
 
 TOKEN = os.environ["BOT_TOKEN"]
 COMMUNITY_ID = int(os.environ["COMMUNITY_ID"])
-JOIN_URL = os.environ["COMMUNITY_JOIN_URL"]
+COMMUNITY_JOIN_URL = os.environ["COMMUNITY_JOIN_URL"]
 ADMIN_ID = 775680088
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
 
 db = sqlite3.connect("mixochat.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
 
+lock = asyncio.Lock()
+
+# ---------------- DATABASE ----------------
+
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS queue (
     user_id INTEGER PRIMARY KEY,
-    joined_at TEXT
+    joined_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS chats (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER PRIMARY KEY AUTOINCREMENT,
     user1 INTEGER NOT NULL,
     user2 INTEGER NOT NULL,
-    active INTEGER DEFAULT 1,
-    created_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS reports (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reporter INTEGER,
-    reported INTEGER,
-    reason TEXT,
-    created_at TEXT
+    active INTEGER DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS ratings (
     chat_id INTEGER,
-    rater INTEGER,
-    rated INTEGER,
+    from_user INTEGER,
     rating TEXT,
-    UNIQUE(chat_id, rater)
+    UNIQUE(chat_id, from_user)
+);
+
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER,
+    reporter INTEGER,
+    reported INTEGER,
+    reason TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """)
+
+# Clear stale searches after a bot restart.
+db.execute("DELETE FROM queue")
+db.execute("UPDATE chats SET active = 0 WHERE active = 1")
 db.commit()
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat()
+# ---------------- HELPERS ----------------
+
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 Find Match", callback_data="find")]
+    ])
 
 
-def register_user(uid):
-    db.execute(
-        "INSERT OR IGNORE INTO users VALUES (?,?)",
-        (uid, now())
-    )
-    db.commit()
+def searching_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Cancel Search", callback_data="cancel")]
+    ])
 
 
-def active_chat(uid):
+def active_chat(user_id):
     return db.execute("""
         SELECT * FROM chats
-        WHERE active=1 AND (user1=? OR user2=?)
-        LIMIT 1
-    """, (uid, uid)).fetchone()
+        WHERE active = 1 AND (user1 = ? OR user2 = ?)
+        ORDER BY chat_id DESC LIMIT 1
+    """, (user_id, user_id)).fetchone()
 
 
-def other_user(chat, uid):
-    return chat["user2"] if chat["user1"] == uid else chat["user1"]
+def partner_of(chat, user_id):
+    return chat["user2"] if chat["user1"] == user_id else chat["user1"]
 
 
-async def is_member(uid, context):
+async def is_member(context, user_id):
     try:
-        member = await context.bot.get_chat_member(COMMUNITY_ID, uid)
-        return member.status in ("member", "administrator", "creator") or (
-            member.status == "restricted" and member.is_member
+        member = await context.bot.get_chat_member(
+            COMMUNITY_ID, user_id
         )
+        return member.status in ("member", "administrator", "creator")
     except Exception:
         return False
 
 
-async def require_membership(update, context):
-    uid = update.effective_user.id
+async def membership_required(update, context):
+    user_id = update.effective_user.id
 
-    if await is_member(uid, context):
+    if await is_member(context, user_id):
         return True
 
-    keyboard = [
-        [InlineKeyboardButton("Join Community", url=JOIN_URL)],
-        [InlineKeyboardButton("Check Membership", callback_data="check")]
-    ]
-
     await update.effective_message.reply_text(
-        "Please join our community to use MixoChat.",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        "Please join our community before using the bot.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                "Join Community",
+                url=COMMUNITY_JOIN_URL
+            )],
+            [InlineKeyboardButton(
+                "Check Membership",
+                callback_data="check"
+            )]
+        ])
     )
     return False
 
 
-def home_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Find Members", callback_data="members")],
-        [InlineKeyboardButton("My Profile", callback_data="profile")],
-        [InlineKeyboardButton("Help", callback_data="help")]
-    ])
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-
-    register_user(update.effective_user.id)
-
-    await update.message.reply_text(
-        "Welcome to MixoChat!\n\n"
-        "Your anonymous profile is ready.\n"
-        "No name or username registration is required.",
-        reply_markup=home_keyboard()
-    )
-
-
-async def members(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-
-    uid = update.effective_user.id
-
-    if not db.execute(
-        "SELECT 1 FROM users WHERE user_id=?", (uid,)
-    ).fetchone():
-        await update.effective_message.reply_text("Please use /start first.")
-        return
-
-    if active_chat(uid):
-        await update.effective_message.reply_text(
-            "You already have an active chat. Use /stop first."
-        )
-        return
-
-    rows = db.execute("""
-        SELECT user_id FROM users
-        WHERE user_id != ?
-        ORDER BY joined_at DESC
-        LIMIT 20
-    """, (uid,)).fetchall()
-
-    if not rows:
-        await update.effective_message.reply_text(
-            "No other registered members are available yet."
-        )
-        return
-
-    keyboard = [
-        [InlineKeyboardButton(
-            f"Community Member {i + 1}",
-            callback_data=f"select:{row['user_id']}"
-        )]
-        for i, row in enumerate(rows)
-    ]
-
-    await update.effective_message.reply_text(
-        "Select a community member to send a connection invitation:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_membership(update, context):
-        return
-
-    uid = update.effective_user.id
-
-    if db.execute(
-        "SELECT 1 FROM users WHERE user_id=?", (uid,)
-    ).fetchone():
-        await update.effective_message.reply_text(
-            "Your anonymous profile is active."
-        )
-    else:
-        await update.effective_message.reply_text(
-            "Please use /start first."
-        )
-
-
-async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    chat = active_chat(uid)
-
-    if not chat:
-        await update.message.reply_text("You are not in an active chat.")
-        return
+async def finish_chat(context, chat, message):
+    chat_id = chat["chat_id"]
+    user1 = chat["user1"]
+    user2 = chat["user2"]
 
     db.execute(
-        "UPDATE chats SET active=0 WHERE id=?",
-        (chat["id"],)
+        "UPDATE chats SET active = 0 WHERE chat_id = ?",
+        (chat_id,)
     )
     db.commit()
 
-    for member_id in (chat["user1"], chat["user2"]):
-        try:
-            keyboard = [[
-                InlineKeyboardButton(
-                    "Like",
-                    callback_data=f"rate:{chat['id']}:like"
-                ),
-                InlineKeyboardButton(
-                    "Dislike",
-                    callback_data=f"rate:{chat['id']}:dislike"
-                )
-            ]]
+    rating_keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("👍 Like", callback_data=f"rate:like:{chat_id}"),
+        InlineKeyboardButton("👎 Dislike", callback_data=f"rate:dislike:{chat_id}")
+    ]])
 
+    for uid in (user1, user2):
+        try:
             await context.bot.send_message(
-                member_id,
-                "The chat has ended. Please rate your experience:",
-                reply_markup=InlineKeyboardMarkup(keyboard)
+                uid,
+                message,
+                reply_markup=rating_keyboard
             )
         except Exception:
             pass
 
 
-async def report(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    chat = active_chat(uid)
+# ---------------- START ----------------
 
-    if not chat:
-        await update.message.reply_text(
-            "You must be in an active chat to submit a report."
-        )
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await membership_required(update, context):
         return
 
-    reason = " ".join(context.args) or "No reason provided"
-    target = other_user(chat, uid)
+    uid = update.effective_user.id
 
-    db.execute("""
-        INSERT INTO reports(reporter,reported,reason,created_at)
-        VALUES(?,?,?,?)
-    """, (uid, target, reason, now()))
+    db.execute(
+        "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
+        (uid,)
+    )
     db.commit()
 
     await update.message.reply_text(
-        "Your report has been submitted for review."
-    )
-
-    await context.bot.send_message(
-        ADMIN_ID,
-        f"New community report\n"
-        f"Reporter ID: {uid}\n"
-        f"Reported ID: {target}\n"
-        f"Reason: {reason}"
+        "Welcome!\n\n"
+        "Tap Find Match to connect with another available community member.\n\n"
+        "Use /stop to end a search or chat.\n"
+        "Use /report followed by a reason to report a problem.",
+        reply_markup=main_keyboard()
     )
 
 
-async def admin_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("This command is for administrators only.")
+# ---------------- FIND MATCH ----------------
+
+async def find_match(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    uid = query.from_user.id
+
+    if not await is_member(context, uid):
+        await query.message.reply_text(
+            "Please join the community first.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "Join Community",
+                    url=COMMUNITY_JOIN_URL
+                )]
+            ])
+        )
         return
 
-    rows = db.execute(
-        "SELECT * FROM reports ORDER BY id DESC LIMIT 20"
-    ).fetchall()
+    async with lock:
+        if active_chat(uid):
+            await query.message.reply_text(
+                "You are already connected. Use /stop to end the chat."
+            )
+            return
 
-    if not rows:
-        await update.message.reply_text("No reports found.")
-        return
+        db.execute(
+            "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
+            (uid,)
+        )
 
-    for row in rows:
-        await update.message.reply_text(
-            f"Report #{row['id']}\n"
-            f"Reporter: {row['reporter']}\n"
-            f"Reported: {row['reported']}\n"
-            f"Reason: {row['reason']}"
+        db.execute("DELETE FROM queue WHERE user_id = ?", (uid,))
+
+        candidates = db.execute("""
+            SELECT user_id FROM queue
+            WHERE user_id != ?
+            ORDER BY joined_at ASC
+        """, (uid,)).fetchall()
+
+        partner = None
+
+        for candidate in candidates:
+            other = candidate["user_id"]
+
+            if active_chat(other):
+                db.execute(
+                    "DELETE FROM queue WHERE user_id = ?", (other,)
+                )
+                continue
+
+            if not await is_member(context, other):
+                db.execute(
+                    "DELETE FROM queue WHERE user_id = ?", (other,)
+                )
+                continue
+
+            partner = other
+            break
+
+        if partner is None:
+            db.execute(
+                "INSERT OR IGNORE INTO queue(user_id) VALUES(?)",
+                (uid,)
+            )
+            db.commit()
+
+            await query.message.reply_text(
+                "🔎 Searching for a member...\n"
+                "You will be connected automatically when someone is available.",
+                reply_markup=searching_keyboard()
+            )
+            return
+
+        db.execute("DELETE FROM queue WHERE user_id IN (?, ?)", (uid, partner))
+
+        cursor = db.execute("""
+            INSERT INTO chats(user1, user2, active)
+            VALUES(?, ?, 1)
+        """, (uid, partner))
+
+        db.commit()
+
+        await context.bot.send_message(
+            uid,
+            "✅ Connected! You can start chatting now.\n"
+            "Use /stop to end the chat."
+        )
+
+        await context.bot.send_message(
+            partner,
+            "✅ Connected! You can start chatting now.\n"
+            "Use /stop to end the chat."
         )
 
 
-async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ---------------- CANCEL SEARCH ----------------
+
+async def cancel_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    uid = query.from_user.id
+
+    db.execute("DELETE FROM queue WHERE user_id = ?", (uid,))
+    db.commit()
+
+    await query.message.reply_text(
+        "Search cancelled.",
+        reply_markup=main_keyboard()
+    )
+
+
+# ---------------- STOP ----------------
+
+async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    if not await require_membership(update, context):
-        return
+    async with lock:
+        db.execute("DELETE FROM queue WHERE user_id = ?", (uid,))
+        db.commit()
+
+        chat = active_chat(uid)
+
+        if not chat:
+            await update.message.reply_text(
+                "Search stopped.",
+                reply_markup=main_keyboard()
+            )
+            return
+
+        await finish_chat(
+            context,
+            chat,
+            "The chat has ended. Please rate your experience."
+        )
+
+
+# ---------------- REPORT ----------------
+
+async def report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    reason = " ".join(context.args).strip()
 
     chat = active_chat(uid)
 
     if not chat:
         await update.message.reply_text(
-            "You are not in an active chat. Use /members."
+            "You are not in an active chat."
         )
         return
 
-    target = other_user(chat, uid)
-
-    if not await is_member(target, context):
-        db.execute(
-            "UPDATE chats SET active=0 WHERE id=?",
-            (chat["id"],)
+    if not reason:
+        await update.message.reply_text(
+            "Please provide a reason.\nExample: /report inappropriate messages"
         )
+        return
+
+    other = partner_of(chat, uid)
+
+    db.execute("""
+        INSERT INTO reports(chat_id, reporter, reported, reason)
+        VALUES(?, ?, ?, ?)
+    """, (chat["chat_id"], uid, other, reason))
+    db.commit()
+
+    try:
+        await context.bot.send_message(
+            ADMIN_ID,
+            "⚠️ New report\n"
+            f"Chat ID: {chat['chat_id']}\n"
+            f"Reporter ID: {uid}\n"
+            f"Reported user ID: {other}\n"
+            f"Reason: {reason}"
+        )
+    except Exception:
+        pass
+
+    await finish_chat(
+        context,
+        chat,
+        "The chat has ended after your report. Thank you for helping keep the community safe."
+    )
+
+
+# ---------------- RATINGS ----------------
+
+async def rating(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    try:
+        _, value, chat_id = query.data.split(":")
+        chat_id = int(chat_id)
+    except (ValueError, TypeError):
+        return
+
+    uid = query.from_user.id
+
+    chat = db.execute(
+        "SELECT * FROM chats WHERE chat_id = ?",
+        (chat_id,)
+    ).fetchone()
+
+    if not chat or uid not in (chat["user1"], chat["user2"]):
+        return
+
+    db.execute("""
+        INSERT OR IGNORE INTO ratings(chat_id, from_user, rating)
+        VALUES(?, ?, ?)
+    """, (chat_id, uid, value))
+    db.commit()
+
+    await query.edit_message_text("Thank you for your feedback!")
+
+
+# ---------------- MEMBERSHIP CHECK ----------------
+
+async def check_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if await is_member(context, query.from_user.id):
+        await query.message.reply_text(
+            "Membership verified. Tap Find Match to begin.",
+            reply_markup=main_keyboard()
+        )
+    else:
+        await query.message.reply_text(
+            "Membership not found. Please join the community first."
+        )
+
+
+async def membership_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    result = update.chat_member
+
+    if not result or result.chat.id != COMMUNITY_ID:
+        return
+
+    status = result.new_chat_member.status
+    uid = result.new_chat_member.user.id
+
+    if status in ("left", "kicked"):
+        db.execute("DELETE FROM queue WHERE user_id = ?", (uid,))
         db.commit()
-        await update.message.reply_text("The connection has ended.")
-        return
 
-    await context.bot.send_message(
-        target,
-        f"Community Member: {update.message.text}"
-    )
-
-
-async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    uid = q.from_user.id
-    data = q.data
-
-    if data == "check":
-        if await is_member(uid, context):
-            register_user(uid)
-            await q.answer("Membership verified!")
-            await q.message.reply_text(
-                "Welcome to MixoChat!",
-                reply_markup=home_keyboard()
+        chat = active_chat(uid)
+        if chat:
+            await finish_chat(
+                context,
+                chat,
+                "The chat has ended because a participant is no longer a community member."
             )
-        else:
-            await q.answer("Please join the community first.", show_alert=True)
-        return
 
-    if not await is_member(uid, context):
-        await q.answer("Community membership required.", show_alert=True)
-        return
 
-    if data == "members":
-        await q.answer()
-        await members(update, context)
-        return
+# ---------------- MESSAGE RELAY ----------------
 
-    if data == "profile":
-        await q.answer()
-        await profile(update, context)
-        return
+async def relay_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    chat = active_chat(uid)
 
-    if data == "help":
-        await q.answer()
-        await q.message.reply_text(
-            "/start - Start the bot\n"
-            "/members - Browse community members\n"
-            "/profile - View your profile\n"
-            "/stop - End an active chat\n"
-            "/report reason - Report a chat partner\n"
-            "/admin_reports - Review reports"
+    if not chat:
+        await update.message.reply_text(
+            "You are not connected. Tap Find Match to start searching.",
+            reply_markup=main_keyboard()
         )
         return
 
-    if data.startswith("select:"):
-        await q.answer()
-        target = int(data.split(":")[1])
-
-        if target == uid:
-            return
-
-        if active_chat(uid) or active_chat(target):
-            await q.message.reply_text("One member is currently busy.")
-            return
-
-        # This community build does not start a chat without
-        # both members explicitly agreeing to connect.
-        await q.message.reply_text(
-            "Connection invitations are not enabled in this build."
+    if not await is_member(context, uid):
+        await finish_chat(
+            context,
+            chat,
+            "The chat has ended because a participant is no longer a community member."
         )
         return
 
-    if data.startswith("rate:"):
-        await q.answer()
-        _, chat_id, rating = data.split(":")
+    other = partner_of(chat, uid)
 
-        chat = db.execute(
-            "SELECT * FROM chats WHERE id=?",
-            (int(chat_id),)
-        ).fetchone()
+    if not await is_member(context, other):
+        await finish_chat(
+            context,
+            chat,
+            "The chat has ended because a participant is no longer a community member."
+        )
+        return
 
-        if not chat or uid not in (chat["user1"], chat["user2"]):
-            await q.answer("Invalid rating.", show_alert=True)
-            return
-
-        try:
-            db.execute(
-                "INSERT INTO ratings VALUES (?,?,?,?)",
-                (int(chat_id), uid, other_user(chat, uid), rating)
-            )
-            db.commit()
-            await q.edit_message_text("Thank you for your feedback!")
-        except sqlite3.IntegrityError:
-            await q.answer("You have already rated this chat.")
+    try:
+        await context.bot.send_message(
+            other,
+            update.message.text
+        )
+    except Exception:
+        await update.message.reply_text(
+            "Message could not be delivered."
+        )
 
 
-async def help_command(update, context):
-    await update.message.reply_text(
-        "MixoChat Help\n\n"
-        "/start - Start\n"
-        "/members - Browse members\n"
-        "/profile - View profile\n"
-        "/stop - End chat\n"
-        "/report reason - Submit report\n"
-        "/help - Help"
-    )
-
+# ---------------- MAIN ----------------
 
 def main():
-    app = Application.builder().token(TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .concurrent_updates(False)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("members", members))
-    app.add_handler(CommandHandler("profile", profile))
+    app.add_handler(CommandHandler("find", start))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("report", report))
-    app.add_handler(CommandHandler("admin_reports", admin_reports))
-    app.add_handler(CommandHandler("help", help_command))
 
-    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(CallbackQueryHandler(find_match, pattern="^find$"))
+    app.add_handler(CallbackQueryHandler(cancel_search, pattern="^cancel$"))
+    app.add_handler(CallbackQueryHandler(check_membership, pattern="^check$"))
+    app.add_handler(CallbackQueryHandler(rating, pattern="^rate:"))
+
     app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, text_message)
+        ChatMemberHandler(membership_update, ChatMemberHandler.CHAT_MEMBER)
+    )
+
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, relay_message)
     )
 
     app.run_webhook(
         listen="0.0.0.0",
         port=int(os.environ.get("PORT", 10000)),
         url_path="telegram",
-        webhook_url=f"{os.environ['RENDER_EXTERNAL_URL'].rstrip('/')}/telegram",
+        webhook_url=(
+            f"{os.environ['RENDER_EXTERNAL_URL'].rstrip('/')}/telegram"
+        ),
         allowed_updates=Update.ALL_TYPES
     )
 
 
 if __name__ == "__main__":
     main()
+
