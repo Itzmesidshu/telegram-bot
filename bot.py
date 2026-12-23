@@ -1,7 +1,6 @@
 
 import os
 import sqlite3
-from datetime import date, datetime
 
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
@@ -27,7 +26,20 @@ CREATE TABLE IF NOT EXISTS users (
 """)
 db.commit()
 
-# Registration steps
+# Add missing columns for existing databases
+columns = [row[1] for row in db.execute("PRAGMA table_info(users)")]
+
+if "age_verified" not in columns:
+    db.execute("ALTER TABLE users ADD COLUMN age_verified INTEGER DEFAULT 0")
+
+if "gender" not in columns:
+    db.execute("ALTER TABLE users ADD COLUMN gender TEXT")
+
+if "registered" not in columns:
+    db.execute("ALTER TABLE users ADD COLUMN registered INTEGER DEFAULT 0")
+
+db.commit()
+
 pending = {}
 
 
@@ -40,12 +52,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """, (user.id, user.first_name))
     db.commit()
 
-    pending[user.id] = "dob"
+    pending[user.id] = "age"
 
     await update.message.reply_text(
         "Welcome! ❤️\n\n"
-        "Age verification is required.\n"
-        "Enter your date of birth in DD/MM/YYYY format."
+        "Please enter your age in numbers.\n"
+        "Minimum age required: 18"
     )
 
 
@@ -54,28 +66,26 @@ async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = user.id
     message = update.message.text.strip()
 
-    if pending.get(user_id) == "dob":
+    if pending.get(user_id) == "age":
 
-        try:
-            dob = datetime.strptime(message, "%d/%m/%Y").date()
-
-            if dob > date.today():
-                raise ValueError
-
-            age = date.today().year - dob.year
-            if (date.today().month, date.today().day) < (dob.month, dob.day):
-                age -= 1
-
-        except ValueError:
+        if not message.isdigit():
             await update.message.reply_text(
-                "Invalid date! Please enter DD/MM/YYYY."
+                "Please enter your age using numbers only."
+            )
+            return
+
+        age = int(message)
+
+        if age < 1 or age > 120:
+            await update.message.reply_text(
+                "Please enter a valid age."
             )
             return
 
         if age < 18:
             pending.pop(user_id, None)
             await update.message.reply_text(
-                "Sorry, this bot is available only to users aged 18 or above.",
+                "Sorry, this bot is available only for users aged 18+.",
                 reply_markup=ReplyKeyboardRemove()
             )
             return
@@ -87,12 +97,10 @@ async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         pending[user_id] = "gender"
 
-        keyboard = [["Male", "Female", "Other"]]
-
         await update.message.reply_text(
             "Age verification successful! ✅\n\nSelect your gender:",
             reply_markup=ReplyKeyboardMarkup(
-                keyboard,
+                [["Male", "Female", "Other"]],
                 resize_keyboard=True,
                 one_time_keyboard=True
             )
@@ -102,7 +110,9 @@ async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if pending.get(user_id) == "gender":
 
         if message not in ["Male", "Female", "Other"]:
-            await update.message.reply_text("Please select a valid option.")
+            await update.message.reply_text(
+                "Please select Male, Female or Other."
+            )
             return
 
         db.execute("""
@@ -118,7 +128,6 @@ async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Registration completed successfully! ❤️",
             reply_markup=ReplyKeyboardRemove()
         )
-        return
 
 
 async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -143,18 +152,15 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pending.pop(update.effective_user.id, None)
-
-    await update.message.reply_text(
-        "Your session has been stopped."
-    )
+    await update.message.reply_text("Session stopped.")
 
 
 def main():
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("profile", profile))
     app.add_handler(CommandHandler("stop", stop))
+    app.add_handler(CommandHandler("profile", profile))
 
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, registration)
@@ -169,4 +175,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
